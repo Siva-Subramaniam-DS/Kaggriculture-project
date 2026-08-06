@@ -6,7 +6,7 @@ import json
 import time
 from typing import Dict, Any
 from agent.parser import ObservationParser
-from agent.planner import Phase2Planner
+from agent.planner import Phase3Planner
 from utils.logger import AgentLogger
 
 # #region agent log
@@ -21,7 +21,7 @@ def _dbg_log(location, message, data=None, hypothesis_id=""):
 
 # Global persistent instances across turns
 _parser = ObservationParser()
-_planner = Phase2Planner()
+_planner = Phase3Planner()
 
 
 def agent(obs: Dict[str, Any], config: Any = None) -> Dict[str, Any]:

@@ -1,6 +1,6 @@
 """
 Task Queue and Worker Scheduler for Kaggriculture.
-Prioritizes farm actions (Emergency > Harvest > Water > Feed > Care > Plant > Clear > Sell > Pass)
+Prioritizes farm actions (Emergency > Peak Harvest > Water > Feed > Care > Plant > Clear > Sell > Pass)
 and assigns tasks across farmer and hired farm hands.
 """
 
@@ -10,13 +10,17 @@ from .state import WorldState, TileState
 from .actions import FarmerAction
 from .helpers import manhattan_distance
 from .movement import MovementEngine
+from .crops import CropManager
+from .constants import CROP_SPECS
 
 Position = Tuple[int, int]
 
 
 class TaskPriority:
     EMERGENCY = 100
+    PEAK_HARVEST = 85
     HARVEST = 80
+    FERTILIZE = 65
     WATER = 60
     FEED = 60
     CARE = 50
@@ -30,7 +34,7 @@ class TaskPriority:
 @dataclass
 class Task:
     """Represents a specific farm task to be executed by a worker."""
-    task_type: str  # 'HARVEST', 'WATER', 'PLANT', 'FEED', 'CARE', 'COLLECT_FERTILIZER', 'CLEAR_WEED', 'SELL', 'IDLE'
+    task_type: str  # 'HARVEST', 'FERTILIZE', 'WATER', 'PLANT', 'FEED', 'CARE', 'COLLECT_FERTILIZER', 'CLEAR_WEED', 'SELL', 'IDLE'
     priority: int
     target_pos: Position
     args: List[Any] = field(default_factory=list)
@@ -54,23 +58,47 @@ class TaskScheduler:
         tasks: List[Task] = []
         me = state.me
 
-        # 1. Harvest Ready Plants
+        # 1. Harvest Plants (Peak yield timing vs ongoing crops)
         for tile in state.get_harvestable_plants():
-            tasks.append(
-                Task(
-                    task_type="HARVEST",
-                    priority=TaskPriority.HARVEST,
-                    target_pos=tile.pos,
-                )
-            )
+            plant = tile.plant
+            if not plant:
+                continue
 
-        # 2. Unwatered Plants
+            crop_spec = CROP_SPECS.get(plant.crop, {})
+            crop_age = state.day - plant.planted_day
+            max_yield_day = crop_spec.get("max_yield_day", 4)
+            is_ongoing = crop_spec.get("ongoing", False)
+
+            # High priority if plant is at peak yield age or ongoing or facing decay
+            if is_ongoing or crop_age >= max_yield_day or plant.consecutive_unwatered >= 1:
+                tasks.append(
+                    Task(
+                        task_type="HARVEST",
+                        priority=TaskPriority.PEAK_HARVEST,
+                        target_pos=tile.pos,
+                    )
+                )
+
+        # 2. Fertilize High-ROI Plants
+        for tile in state.get_plants():
+            if CropManager.should_fertilize(tile, state):
+                tasks.append(
+                    Task(
+                        task_type="FERTILIZE",
+                        priority=TaskPriority.FERTILIZE,
+                        target_pos=tile.pos,
+                    )
+                )
+
+        # 3. Unwatered Plants (Water to build daily bonus yield up to peak age)
         for tile in state.get_unwatered_plants():
             plant = tile.plant
-            # Higher emergency if consecutive unwatered >= 1 (facing weed conversion next)
+            if not plant:
+                continue
+
             priority = (
                 TaskPriority.EMERGENCY
-                if plant and plant.consecutive_unwatered >= 1
+                if plant.consecutive_unwatered >= 1
                 else TaskPriority.WATER
             )
             tasks.append(
@@ -81,7 +109,7 @@ class TaskScheduler:
                 )
             )
 
-        # 3. Unfed Animals
+        # 4. Unfed Animals
         for tile in state.get_unfed_animals():
             animal = tile.animal
             priority = (
@@ -97,7 +125,7 @@ class TaskScheduler:
                 )
             )
 
-        # 4. Animal Care (if fed)
+        # 5. Animal Care (if fed)
         for tile in state.get_animal_structures():
             if tile.animal and tile.animal.is_occupied and not tile.animal.cared_today:
                 tasks.append(
@@ -108,7 +136,7 @@ class TaskScheduler:
                     )
                 )
 
-        # 5. Collect Fertilizer
+        # 6. Collect Fertilizer
         for tile in state.get_animal_structures():
             if tile.animal and tile.animal.fertilizer_available:
                 tasks.append(
@@ -119,7 +147,7 @@ class TaskScheduler:
                     )
                 )
 
-        # 6. Plant Seeds (if we have empty tiles and seed inventory)
+        # 7. Plant Seeds (if we have empty tiles and seed inventory)
         seed_queue = [crop for crop, qty in me.seeds.items() for _ in range(qty)]
         if seed_queue:
             empty_tiles = state.get_empty_unlocked_tiles()
@@ -134,7 +162,7 @@ class TaskScheduler:
                         )
                     )
 
-        # 7. Clear Weeds
+        # 8. Clear Weeds
         for tile in state.get_weeds():
             tasks.append(
                 Task(
@@ -147,64 +175,6 @@ class TaskScheduler:
         # Sort tasks by priority descending
         tasks.sort(key=lambda t: t.priority, reverse=True)
         return tasks
-
-    def assign_all_workers(
-        self, state: WorldState, tasks: List[Task]
-    ) -> Tuple[FarmerAction, List[FarmerAction], List[Optional[Task]]]:
-        """
-        Assigns distinct tasks to farmer and each farm hand.
-        Removes claimed target positions so workers do not pile onto the same tile.
-        """
-        me = state.me
-        remaining_tasks = list(tasks)
-        blocked_positions = state.get_locked_positions()
-        assigned_tasks: List[Optional[Task]] = []
-
-        farmer_action, farmer_task = self.assign_worker_action(
-            me.farmer_pos, remaining_tasks, state, blocked_positions
-        )
-        assigned_tasks.append(farmer_task)
-        if farmer_task:
-            remaining_tasks = self._remove_claimed_tasks(remaining_tasks, farmer_task)
-
-        hands_actions: List[FarmerAction] = []
-        for hand_pos in me.hands_pos:
-            hand_action, hand_task = self.assign_worker_action(
-                hand_pos, remaining_tasks, state, blocked_positions
-            )
-            hands_actions.append(hand_action)
-            assigned_tasks.append(hand_task)
-            if hand_task:
-                remaining_tasks = self._remove_claimed_tasks(remaining_tasks, hand_task)
-
-        return farmer_action, hands_actions, assigned_tasks
-
-    def _remove_claimed_tasks(self, tasks: List[Task], claimed: Task) -> List[Task]:
-        """Remove tasks targeting the same tile once a worker has claimed it."""
-        return [t for t in tasks if t.target_pos != claimed.target_pos]
-
-    def _current_tile_action(
-        self, worker_pos: Position, state: WorldState
-    ) -> Optional[Tuple[FarmerAction, Task]]:
-        """Handle urgent harvest/water on the tile the worker is already standing on."""
-        current_tile = state.get_tile(worker_pos[0], worker_pos[1])
-
-        if current_tile.plant:
-            plant = current_tile.plant
-            if plant.is_harvestable:
-                return FarmerAction.harvest(), Task(
-                    task_type="HARVEST",
-                    priority=TaskPriority.HARVEST,
-                    target_pos=worker_pos,
-                )
-            if not plant.watered_today:
-                return FarmerAction.water(), Task(
-                    task_type="WATER",
-                    priority=TaskPriority.WATER,
-                    target_pos=worker_pos,
-                )
-
-        return None
 
     def assign_worker_action(
         self,
@@ -226,16 +196,16 @@ class TaskScheduler:
         if not tasks:
             return FarmerAction.pass_action(), None
 
-        # Pick highest priority task, breaking ties by closest Manhattan distance
         best_task = min(
             tasks,
             key=lambda t: (-t.priority, manhattan_distance(worker_pos, t.target_pos)),
         )
 
-        # If already standing on target position, perform tile action
         if worker_pos == best_task.target_pos:
             if best_task.task_type == "HARVEST":
                 return FarmerAction.harvest(), best_task
+            elif best_task.task_type == "FERTILIZE":
+                return FarmerAction.fertilize(), best_task
             elif best_task.task_type == "WATER":
                 return FarmerAction.water(), best_task
             elif best_task.task_type == "PLANT":
@@ -250,8 +220,45 @@ class TaskScheduler:
             elif best_task.task_type == "CLEAR_WEED":
                 return FarmerAction("DIG"), best_task
 
-        # Otherwise step towards target tile using movement engine
         move_action = self.movement_engine.move_toward(
             worker_pos, best_task.target_pos, blocked_positions
         )
         return move_action, best_task
+
+    def _current_tile_action(
+        self, worker_pos: Position, state: WorldState
+    ) -> Optional[Tuple[FarmerAction, Task]]:
+        """Handle urgent harvest/water on the tile the worker is already standing on."""
+        current_tile = state.get_tile(worker_pos[0], worker_pos[1])
+
+        if current_tile.plant:
+            plant = current_tile.plant
+            crop_spec = CROP_SPECS.get(plant.crop, {})
+            crop_age = state.day - plant.planted_day
+            max_yield_day = crop_spec.get("max_yield_day", 4)
+            is_ongoing = crop_spec.get("ongoing", False)
+
+            # Water first if not watered today and not at peak age yet
+            if not plant.watered_today and crop_age < max_yield_day and not is_ongoing:
+                return FarmerAction.water(), Task(
+                    task_type="WATER",
+                    priority=TaskPriority.WATER,
+                    target_pos=worker_pos,
+                )
+
+            # Harvest if at peak age or ongoing or facing decay
+            if plant.is_harvestable and (is_ongoing or crop_age >= max_yield_day or plant.consecutive_unwatered >= 1):
+                return FarmerAction.harvest(), Task(
+                    task_type="HARVEST",
+                    priority=TaskPriority.PEAK_HARVEST,
+                    target_pos=worker_pos,
+                )
+
+            if not plant.watered_today:
+                return FarmerAction.water(), Task(
+                    task_type="WATER",
+                    priority=TaskPriority.WATER,
+                    target_pos=worker_pos,
+                )
+
+        return None

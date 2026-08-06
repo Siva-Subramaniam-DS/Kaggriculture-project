@@ -1,28 +1,18 @@
 """
 Planner Module for Kaggriculture.
-Includes BasePlanner, Phase 1 SimplePlanner, and Phase 2 Phase2Planner.
+Includes BasePlanner, Phase 1 SimplePlanner, Phase 2 Phase2Planner, and Phase 3 Phase3Planner.
 """
 
-import json
-import time
 from abc import ABC, abstractmethod
-from typing import List
+from typing import List, Dict
 from .state import WorldState
 from .actions import AgentOutput, FarmerAction, MarketOrder
 from .helpers import direction_to, manhattan_distance
 from .scheduler import TaskScheduler
 from .movement import MovementEngine
+from .crops import CropManager
+from .constants import CROP_SPECS
 from utils.logger import AgentLogger
-
-# #region agent log
-_DEBUG_LOG_PATH = "debug-576fff.log"
-def _dbg_log(location, message, data=None, hypothesis_id=""):
-    try:
-        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"sessionId": "576fff", "location": location, "message": message, "data": data or {}, "hypothesisId": hypothesis_id, "timestamp": int(time.time() * 1000)}) + "\n")
-    except Exception:
-        pass
-# #endregion
 
 
 class BasePlanner(ABC):
@@ -35,10 +25,7 @@ class BasePlanner(ABC):
 
 
 class SimplePlanner(BasePlanner):
-    """
-    Phase 1 Simple Baseline Planner.
-    Verifies parser, state object, decision flow, and output formatting.
-    """
+    """Phase 1 Simple Baseline Planner."""
 
     def plan(self, state: WorldState) -> AgentOutput:
         market_orders: List[MarketOrder] = []
@@ -48,17 +35,14 @@ class SimplePlanner(BasePlanner):
         fx, fy = me.farmer_pos
         current_tile = state.get_tile(fx, fy)
 
-        # 1. Market Orders: Sell produce sitting in shed
         for product, quantity in me.shed.items():
             if quantity > 0:
                 market_orders.append(MarketOrder.sell(product, quantity))
 
-        # 2. Market Orders: Buy wheat seeds if seeds < 2 and money >= 10
         wheat_seeds = me.seeds.get("WHEAT", 0)
         if wheat_seeds < 2 and me.money >= 10:
             market_orders.append(MarketOrder.buy_seed("WHEAT", 1))
 
-        # 3. Farmer Action Resolution
         if current_tile.plant:
             plant = current_tile.plant
             if plant.is_harvestable:
@@ -120,9 +104,48 @@ class SimplePlanner(BasePlanner):
 
 
 class Phase2Planner(BasePlanner):
+    """Phase 2 Advanced Planner with TaskScheduler and A* Pathfinding."""
+
+    def __init__(self):
+        self.scheduler = TaskScheduler()
+        self.movement_engine = MovementEngine()
+
+    def plan(self, state: WorldState) -> AgentOutput:
+        market_orders: List[MarketOrder] = []
+        me = state.me
+
+        for product, quantity in me.shed.items():
+            if quantity > 0:
+                market_orders.append(MarketOrder.sell(product, quantity))
+
+        wheat_seeds = me.seeds.get("WHEAT", 0)
+        empty_tiles_count = len(state.get_empty_unlocked_tiles())
+
+        if wheat_seeds < min(5, empty_tiles_count) and me.money >= 10:
+            buy_qty = min(5 - wheat_seeds, int(me.money // 10))
+            if buy_qty > 0:
+                market_orders.append(MarketOrder.buy_seed("WHEAT", buy_qty))
+
+        tasks = self.scheduler.generate_tasks(state)
+        farmer_action, _ = self.scheduler.assign_worker_action(me.farmer_pos, tasks, state)
+
+        hands_actions: List[FarmerAction] = []
+        for hand_pos in me.hands_pos:
+            hand_action, _ = self.scheduler.assign_worker_action(hand_pos, tasks, state)
+            hands_actions.append(hand_action)
+
+        return AgentOutput(
+            farmer_action=farmer_action,
+            hands_actions=hands_actions,
+            market_orders=market_orders,
+        )
+
+
+class Phase3Planner(BasePlanner):
     """
-    Phase 2 Advanced Planner.
-    Integrates TaskScheduler, MovementEngine, and A* Pathfinding for multi-worker prioritization.
+    Phase 3 Crop Manager & Economics Planner.
+    Incorporates instant produce sales from shed & inventory, season-aware seed purchasing,
+    fertilizing, and priority task execution.
     """
 
     def __init__(self):
@@ -133,47 +156,55 @@ class Phase2Planner(BasePlanner):
         market_orders: List[MarketOrder] = []
         me = state.me
 
-        # 1. Market Orders: Sell produce sitting in shed
-        for product, quantity in me.shed.items():
+        # 1. Market Orders: Sell produce immediately from both shed AND farmer inventories
+        total_produce: Dict[str, int] = dict(me.shed)
+        for inv in me.inventories:
+            for item, qty in inv.items():
+                total_produce[item] = total_produce.get(item, 0) + qty
+
+        for product, quantity in total_produce.items():
             if quantity > 0:
                 market_orders.append(MarketOrder.sell(product, quantity))
 
-        # 2. Seed Purchasing Logic: Maintain seed inventory for planting
-        wheat_seeds = me.seeds.get("WHEAT", 0)
+        # 2. Dynamic Seed Purchasing (Cash Flow First + High-ROI Melons)
         empty_tiles_count = len(state.get_empty_unlocked_tiles())
+        active_melons = len(state.get_plants("MELON"))
 
-        if wheat_seeds < min(5, empty_tiles_count) and me.money >= 10:
-            buy_qty = min(5 - wheat_seeds, int(me.money // 10))
-            if buy_qty > 0:
-                market_orders.append(MarketOrder.buy_seed("WHEAT", buy_qty))
+        # Buy Melon seeds if under 2 active and money available
+        if active_melons < 2 and me.seeds.get("MELON", 0) == 0 and state.day <= 18 and me.money >= 80:
+            market_orders.append(MarketOrder.buy_seed("MELON", 1))
 
-        # 3. Task Generation & Priority Scheduling
+        # Buy fast turnover Carrot/Wheat seeds for remaining empty tiles
+        carrot_seeds = me.seeds.get("CARROT", 0)
+        wheat_seeds = me.seeds.get("WHEAT", 0)
+        total_fast_seeds = carrot_seeds + wheat_seeds
+
+        if total_fast_seeds < min(6, empty_tiles_count):
+            needed = min(6 - total_fast_seeds, empty_tiles_count)
+            if me.money >= 20:
+                buy_carrots = min(needed, int(me.money // 20))
+                if buy_carrots > 0:
+                    market_orders.append(MarketOrder.buy_seed("CARROT", buy_carrots))
+            elif me.money >= 10:
+                buy_wheat = min(needed, int(me.money // 10))
+                if buy_wheat > 0:
+                    market_orders.append(MarketOrder.buy_seed("WHEAT", buy_wheat))
+
+        # 3. Market Orders: Buy Fertilizer if positive ROI
+        for tile in state.get_plants():
+            if CropManager.should_fertilize(tile, state) and me.shed.get("FERTILIZER", 0) == 0:
+                if me.money >= 150:
+                    market_orders.append(MarketOrder.buy_product("FERTILIZER", 1))
+                    break
+
+        # 4. Priority Task Queue & Worker Assignment
         tasks = self.scheduler.generate_tasks(state)
+        farmer_action, _ = self.scheduler.assign_worker_action(me.farmer_pos, tasks, state)
 
-        # 4. Worker Task Assignments (farmer + hands, deduplicated targets)
-        farmer_action, hands_actions, assigned_tasks = self.scheduler.assign_all_workers(
-            state, tasks
-        )
-
-        # #region agent log
-        if state.step % 24 == 0:
-            targets = [t.target_pos for t in assigned_tasks if t]
-            _dbg_log("planner.py:plan", "worker_targets", {
-                "step": state.step, "worker_count": 1 + len(me.hands_pos),
-                "targets": [list(t) for t in targets],
-                "duplicate_targets": len(targets) - len(set(targets)),
-                "wheat_seeds": me.seeds.get("WHEAT", 0),
-                "empty_tiles": len(state.get_empty_unlocked_tiles()),
-                "market_orders": len(market_orders),
-            }, "A")
-        if state.step % 24 == 0 and market_orders:
-            buy_qty = sum(o.args[1] for o in market_orders if o.action_type == "BUY_SEED")
-            empty_count = len(state.get_empty_unlocked_tiles())
-            _dbg_log("planner.py:plan", "seed_purchase_check", {
-                "step": state.step, "buy_qty": buy_qty, "empty_tiles": empty_count,
-                "wasted_buy": buy_qty > 0 and empty_count == 0,
-            }, "D")
-        # #endregion
+        hands_actions: List[FarmerAction] = []
+        for hand_pos in me.hands_pos:
+            hand_action, _ = self.scheduler.assign_worker_action(hand_pos, tasks, state)
+            hands_actions.append(hand_action)
 
         return AgentOutput(
             farmer_action=farmer_action,
