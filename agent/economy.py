@@ -150,19 +150,40 @@ class EconomyEngine:
         return investments
 
     @classmethod
+    def get_target_hires(cls, state: WorldState) -> int:
+        """Calculates optimal number of hired hands for today based on farm size and workload."""
+        if state.day >= 29:
+            return 0
+        unlocked = len(state.me.unlocked_quadrants)
+        if unlocked == 1:
+            return 4
+        elif unlocked == 2:
+            return 6
+        else:
+            return 8
+
+    @classmethod
     def should_buy_land(cls, state: WorldState) -> bool:
         """Determines whether buying land quadrant is ROI positive."""
-        if state.day >= 15 or len(state.me.unlocked_quadrants) >= 2:
+        unlocked = len(state.me.unlocked_quadrants)
+        if state.day >= 22 or unlocked >= 3:
             return False
-        return state.me.money >= 1500.0
+        
+        planted_tiles = len(state.get_plants())
+        min_plants = 15 if unlocked == 1 else 35
+        if planted_tiles < min_plants:
+            return False
+
+        cost = 1000.0 if unlocked == 1 else 2000.0
+        return state.me.money >= (cost + 800.0)
 
     @classmethod
     def should_hire_workers(cls, state: WorldState) -> bool:
         """Determines whether hiring farm hands today is ROI positive."""
-        if state.day >= 28:
+        if state.day >= 29:
             return False
-        max_hires = 2 if len(state.me.unlocked_quadrants) >= 2 else 1
-        return state.me.hires_today < max_hires and state.me.money >= 300.0
+        target = cls.get_target_hires(state)
+        return state.me.hires_today < target and state.me.money >= 50.0
 
     @classmethod
     def should_build_coop(cls, state: WorldState) -> bool:

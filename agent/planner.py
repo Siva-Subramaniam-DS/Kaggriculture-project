@@ -65,7 +65,7 @@ class GrandmasterPlanner:
 
         # Stage 6: Plan Movement & Field Actions for Farmer and Hired Hands
         farmer_action_list = ["PASS"]
-        hands_action_lists = []
+        hands_action_lists = [["PASS"] for _ in range(len(state.me.hands_pos))]
 
         for assignment in assignments:
             step_action = MovementPlanner.get_next_action(assignment, state)
@@ -73,12 +73,8 @@ class GrandmasterPlanner:
 
             if assignment.worker_id == 0:
                 farmer_action_list = action_args
-            else:
-                hands_action_lists.append(action_args)
-
-        # Ensure hands_action_lists matches number of active hired hands
-        while len(hands_action_lists) < len(state.me.hands_pos):
-            hands_action_lists.append(["PASS"])
+            elif 1 <= assignment.worker_id <= len(state.me.hands_pos):
+                hands_action_lists[assignment.worker_id - 1] = action_args
 
         # Stage 7 & 8: Evaluate Economy & Market Orders
         market_orders: List[List[Any]] = []
@@ -86,21 +82,24 @@ class GrandmasterPlanner:
         empty_unlocked_tiles = len(state.get_empty_unlocked_tiles())
         seeds_held = sum(state.me.seeds.values())
 
-        # 8a. Land Expansion Order (Only if money is plentiful and current quadrant is well utilized)
-        if EconomyEngine.should_buy_land(state) and empty_unlocked_tiles < 8:
+        # 8a. Aggressive Early-Day Worker Hiring
+        target_hires = EconomyEngine.get_target_hires(state)
+        needed_hires = max(0, target_hires - state.me.hires_today)
+        if needed_hires > 0 and state.me.money >= 150.0:
+            for _ in range(min(needed_hires, 4)):
+                market_orders.append(["HIRE"])
+
+        # 8b. Land Expansion Order
+        if EconomyEngine.should_buy_land(state) and empty_unlocked_tiles < 15:
             market_orders.append(["BUY_LAND"])
 
-        # 8b. Smart Worker Hiring Order (Only hire if there is heavy farm workload)
-        if EconomyEngine.should_hire_workers(state) and len(candidate_tasks) >= 6:
-            market_orders.append(["HIRE"])
-
         # 8c. Bulk Seed Buying Orders (Keep empty tiles planted with high-ROI crops)
-        needed_seeds = max(0, min(10, empty_unlocked_tiles - seeds_held))
-        if needed_seeds > 0 and state.me.money >= 100:
-            if state.day <= 5:
+        needed_seeds = max(0, min(15, empty_unlocked_tiles - seeds_held))
+        if needed_seeds > 0 and state.me.money >= 60.0:
+            if state.day <= 6:
                 # Early game: Carrot (fast 2-day ROI)
-                market_orders.append(["BUY_SEED", "CARROT", min(needed_seeds, 5)])
-            elif state.day <= 22:
+                market_orders.append(["BUY_SEED", "CARROT", min(needed_seeds, 6)])
+            elif state.day <= 24:
                 # Mid game: Melon (high $250 ROI) & Carrot
                 melon_qty = min(needed_seeds, 4)
                 carrot_qty = max(0, min(needed_seeds - melon_qty, 4))
@@ -108,14 +107,15 @@ class GrandmasterPlanner:
                     market_orders.append(["BUY_SEED", "MELON", melon_qty])
                 if carrot_qty > 0:
                     market_orders.append(["BUY_SEED", "CARROT", carrot_qty])
-            elif state.day <= 26:
+            elif state.day <= 27:
                 # Late game: Wheat (quick harvest before end)
-                market_orders.append(["BUY_SEED", "WHEAT", min(needed_seeds, 5)])
+                market_orders.append(["BUY_SEED", "WHEAT", min(needed_seeds, 6)])
 
         # 8d. Livestock Buying Orders (Cow + Wheat feed loop)
+        wheat_in_shed = state.me.shed.get("WHEAT", 0)
         cows_held = state.me.shed.get("COW", 0) + sum(inv.get("COW", 0) for inv in state.me.inventories)
         cow_structures = sum(1 for t in state.get_animal_structures() if t.animal and t.animal.animal == "COW")
-        if cows_held + cow_structures < 2 and state.me.money >= 800 and state.day <= 15:
+        if cows_held + cow_structures < 2 and state.me.money >= 1500 and wheat_in_shed >= 10 and state.day <= 15:
             market_orders.append(["BUY_ANIMAL", "COW", 1])
 
         # 8e. Produce Selling Orders (Sell all produce sitting in shed)
