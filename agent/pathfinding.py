@@ -1,93 +1,160 @@
 """
-A* Pathfinding Algorithm for Kaggriculture.
-Computes optimal grid paths on 10x10 farm board.
+A* Pathfinding Engine for Kaggriculture AI System.
+Implements A* graph search algorithm, Manhattan distance heuristics, nearest tile selection,
+reachable tile set expansion, and multi-turn distance estimation.
 """
 
 import heapq
-from typing import List, Tuple, Optional, Set
-from .helpers import manhattan_distance, get_adjacent_positions, direction_to
-from .constants import DEFAULT_BOARD_SIZE
+from typing import List, Tuple, Set, Optional, Dict
+from .world_state import WorldState
+from .constants import BOARD_SIZE
 
 Position = Tuple[int, int]
 
 
+def distance(start: Position, goal: Position) -> int:
+    """
+    Calculates Manhattan distance between start (x1, y1) and goal (x2, y2).
+    Formula: |x1 - x2| + |y1 - y2|
+    """
+    return abs(start[0] - goal[0]) + abs(start[1] - goal[1])
+
+
+def nearest_tile(start: Position, candidate_tiles: List[Position]) -> Optional[Position]:
+    """
+    Finds and returns tile from candidate list closest to start using Manhattan distance.
+    """
+    if not candidate_tiles:
+        return None
+    return min(candidate_tiles, key=lambda p: distance(start, p))
+
+
+def future_distance(start: Position, goal: Position, turns: int) -> int:
+    """
+    Estimates remaining Manhattan distance after walking toward goal for N turns.
+    """
+    current_dist = distance(start, goal)
+    return max(0, current_dist - turns)
+
+
 class AStarPathfinder:
     """
-    A* Grid Pathfinder for navigating the farm board efficiently.
+    A* Pathfinder implementing optimal path discovery on 10x10 farm grid with obstacle avoidance.
     """
 
-    def __init__(self, board_size: int = DEFAULT_BOARD_SIZE):
-        self.board_size = board_size
-
+    @classmethod
     def find_path(
-        self,
+        cls,
         start: Position,
-        target: Position,
+        goal: Position,
+        state: WorldState,
         blocked_positions: Optional[Set[Position]] = None,
     ) -> List[Position]:
         """
-        Finds optimal path from start to target position using A* search.
-        Returns list of positions including target (excluding start).
-        Returns empty list if start == target or target unreachable.
+        Finds optimal grid path from start to goal avoiding blocked positions.
+        Returns list of grid positions from start to goal inclusive.
         """
-        if start == target:
-            return []
+        if start == goal:
+            return [start]
 
         if blocked_positions is None:
             blocked_positions = set()
 
-        # Priority queue storing tuples: (f_score, count, current_pos, path)
-        open_set = []
-        count = 0
-        heapq.heappush(open_set, (manhattan_distance(start, target), count, start, [start]))
-        
-        g_scores = {start: 0}
-        visited = set()
+        # Priority queue stores tuples of (f_score, current_pos)
+        open_set: List[Tuple[int, Position]] = []
+        heapq.heappush(open_set, (distance(start, goal), start))
+
+        came_from: Dict[Position, Position] = {}
+        g_score: Dict[Position, int] = {start: 0}
+
+        visited: Set[Position] = set()
 
         while open_set:
-            _, _, current, path = heapq.heappop(open_set)
+            _, current = heapq.heappop(open_set)
 
-            if current == target:
-                return path[1:]  # Return path excluding start position
+            if current == goal:
+                # Reconstruct path
+                path = [current]
+                while current in came_from:
+                    current = came_from[current]
+                    path.append(current)
+                path.reverse()
+                return path
 
             if current in visited:
                 continue
             visited.add(current)
 
-            for neighbor in get_adjacent_positions(current, self.board_size):
-                if neighbor in blocked_positions and neighbor != target:
-                    continue
+            # Check 4 orthogonal neighbors (NORTH, SOUTH, EAST, WEST)
+            cx, cy = current
+            neighbors = [
+                (cx, cy - 1),  # NORTH
+                (cx, cy + 1),  # SOUTH
+                (cx + 1, cy),  # EAST
+                (cx - 1, cy),  # WEST
+            ]
 
-                tentative_g = g_scores[current] + 1
+            for nx, ny in neighbors:
+                if 0 <= nx < BOARD_SIZE and 0 <= ny < BOARD_SIZE:
+                    neighbor = (nx, ny)
 
-                if neighbor not in g_scores or tentative_g < g_scores[neighbor]:
-                    g_scores[neighbor] = tentative_g
-                    f_score = tentative_g + manhattan_distance(neighbor, target)
-                    count += 1
-                    heapq.heappush(open_set, (f_score, count, neighbor, path + [neighbor]))
+                    # Check if neighbor is blocked (e.g. locked quadrant)
+                    if neighbor in blocked_positions and neighbor != goal:
+                        continue
 
-        return []  # Path not found
+                    tentative_g = g_score[current] + 1
+                    if tentative_g < g_score.get(neighbor, float("inf")):
+                        came_from[neighbor] = current
+                        g_score[neighbor] = tentative_g
+                        f_score = tentative_g + distance(neighbor, goal)
+                        heapq.heappush(open_set, (f_score, neighbor))
 
-    def get_next_step_direction(
-        self,
-        start: Position,
-        target: Position,
-        blocked_positions: Optional[Set[Position]] = None,
-    ) -> str:
-        """
-        Calculates path and returns immediate next move direction ('NORTH', 'SOUTH', 'EAST', 'WEST', 'PASS').
-        """
-        if start == target:
-            return "PASS"
+        # Fallback: direct line path if no unblocked path found
+        return cls._direct_fallback_path(start, goal)
 
-        path = self.find_path(start, target, blocked_positions)
-        if not path:
-            # Fallback to direct greedy direction if pathfinding is blocked
-            dir_cmd = direction_to(start, target)
-            if dir_cmd:
-                return dir_cmd
-            return "PASS"
+    @classmethod
+    def _direct_fallback_path(cls, start: Position, goal: Position) -> List[Position]:
+        """Generates direct step path when A* search finds no unblocked path."""
+        path = [start]
+        cx, cy = start
+        gx, gy = goal
 
-        next_pos = path[0]
-        direction = direction_to(start, next_pos)
-        return direction if direction else "PASS"
+        while (cx, cy) != (gx, gy):
+            if cx < gx:
+                cx += 1
+            elif cx > gx:
+                cx -= 1
+            elif cy < gy:
+                cy += 1
+            elif cy > gy:
+                cy -= 1
+            path.append((cx, cy))
+        return path
+
+
+def find_path(
+    start: Position,
+    goal: Position,
+    state: WorldState,
+    blocked_positions: Optional[Set[Position]] = None,
+) -> List[Position]:
+    """Helper wrapper function calling AStarPathfinder.find_path."""
+    return AStarPathfinder.find_path(start, goal, state, blocked_positions)
+
+
+def reachable_tiles(
+    start: Position, max_distance: int, state: WorldState
+) -> List[Position]:
+    """
+    Returns list of all grid positions reachable within max_distance steps from start.
+    """
+    reachable = []
+    blocked = state.get_locked_positions()
+
+    for y in range(BOARD_SIZE):
+        for x in range(BOARD_SIZE):
+            pos = (x, y)
+            if pos not in blocked and distance(start, pos) <= max_distance:
+                reachable.append(pos)
+
+    return reachable

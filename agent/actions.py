@@ -16,6 +16,9 @@ class FarmerAction:
     def to_raw(self) -> List[Any]:
         return [self.type] + [str(a) for a in self.args]
 
+    def to_action_args(self) -> List[Any]:
+        return self.to_raw()
+
     @classmethod
     def pass_action(cls) -> "FarmerAction":
         return cls("PASS")
@@ -39,6 +42,42 @@ class FarmerAction:
     @classmethod
     def fertilize(cls) -> "FarmerAction":
         return cls("FERTILIZE")
+
+    @classmethod
+    def pickup(cls, item: str, quantity: int = 1) -> "FarmerAction":
+        return cls("PICKUP", [item.upper(), quantity])
+
+    @classmethod
+    def drop(cls) -> "FarmerAction":
+        return cls("DROP")
+
+    @classmethod
+    def place(cls, item: str) -> "FarmerAction":
+        return cls("PLACE", [item.upper()])
+
+    @classmethod
+    def feed(cls) -> "FarmerAction":
+        return cls("FEED")
+
+    @classmethod
+    def care(cls) -> "FarmerAction":
+        return cls("CARE")
+
+    @classmethod
+    def collect_fertilizer(cls) -> "FarmerAction":
+        return cls("COLLECT_FERTILIZER")
+
+    @classmethod
+    def build_coop(cls) -> "FarmerAction":
+        return cls("BUILD_COOP")
+
+    @classmethod
+    def build_pasture(cls) -> "FarmerAction":
+        return cls("BUILD_PASTURE")
+
+    @classmethod
+    def dig(cls) -> "FarmerAction":
+        return cls("DIG")
 
 
 @dataclass

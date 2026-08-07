@@ -1,86 +1,90 @@
 """
-Movement Engine for Kaggriculture.
-Translates navigation targets into step-by-step direction commands for farmers and hands.
+Movement Planner Module for Kaggriculture AI System.
+Translates WorkerAssignment objects into raw executable FarmerAction steps (NORTH, SOUTH, EAST, WEST, or tile actions).
+Utilizes AStarPathfinder for navigation.
 """
 
-import json
-import time
-from typing import Tuple, List, Optional, Set
-from .pathfinding import AStarPathfinder
-from .helpers import manhattan_distance, is_shed_adjacent
+from typing import Optional, Set, Tuple
 from .actions import FarmerAction
-from .constants import DEFAULT_BOARD_SIZE, SHED_ADJACENT_TILES
-
-# #region agent log
-_DEBUG_LOG_PATH = "debug-576fff.log"
-_move_log_count = 0
-def _dbg_log(location, message, data=None, hypothesis_id=""):
-    try:
-        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"sessionId": "576fff", "location": location, "message": message, "data": data or {}, "hypothesisId": hypothesis_id, "timestamp": int(time.time() * 1000)}) + "\n")
-    except Exception:
-        pass
-# #endregion
+from .task import Task
+from .assignment import WorkerAssignment
+from .world_state import WorldState
+from .pathfinding import AStarPathfinder
+from .helpers import direction_to, is_shed_adjacent
 
 Position = Tuple[int, int]
 
 
-class MovementEngine:
+class MovementPlanner:
     """
-    Movement Engine managing unit motion, pathfinding step execution, and boundary constraints.
+    Movement Planner calculating immediate 1-step action given a worker assignment.
     """
 
-    def __init__(self, board_size: int = DEFAULT_BOARD_SIZE):
-        self.pathfinder = AStarPathfinder(board_size=board_size)
-
-    def move_toward(
-        self,
-        current_pos: Position,
-        target_pos: Position,
-        blocked_positions: Optional[Set[Position]] = None,
+    @classmethod
+    def get_next_action(
+        cls, assignment: WorkerAssignment, state: WorldState
     ) -> FarmerAction:
         """
-        Generates FarmerAction command to move unit 1 step closer to target position.
-        Returns FarmerAction.pass_action() if already at target or blocked.
+        Calculates immediate FarmerAction step for worker assignment.
         """
-        if current_pos == target_pos:
-            return FarmerAction.pass_action()
+        worker_pos = assignment.worker_pos
+        task = assignment.task
+        target_pos = task.position
 
-        direction = self.pathfinder.get_next_step_direction(
-            current_pos, target_pos, blocked_positions
-        )
-        # #region agent log
-        global _move_log_count
-        if _move_log_count < 50 and direction != "PASS":
-            nx, ny = current_pos
-            if direction == "NORTH": ny -= 1
-            elif direction == "SOUTH": ny += 1
-            elif direction == "EAST": nx += 1
-            elif direction == "WEST": nx -= 1
-            _dbg_log("movement.py:move_toward", "step_direction", {
-                "from": list(current_pos), "to": list(target_pos),
-                "direction": direction, "next_pos": [nx, ny],
-                "next_on_locked_quadrant": nx >= 5 or ny >= 5,
-            }, "B")
-            _move_log_count += 1
-        # #endregion
-        if direction == "PASS":
-            return FarmerAction.pass_action()
-        return FarmerAction.move(direction)
+        # 1. If worker is already at target position, execute tile action
+        if worker_pos == target_pos:
+            return cls._execute_tile_action(task, worker_pos, state)
 
-    def move_to_nearest_shed_adjacent(
-        self,
-        current_pos: Position,
-        blocked_positions: Optional[Set[Position]] = None,
+        # 2. If worker needs to pick up an item from shed, check adjacency
+        if "PICKUP" in task.task_type:
+            if is_shed_adjacent(worker_pos):
+                item = task.args[0] if task.args else "COW"
+                qty = task.args[1] if len(task.args) > 1 else 1
+                return FarmerAction.pickup(item, qty)
+
+        # 3. Otherwise, use A* pathfinder to step toward target position (locked tiles are passable for movement)
+        blocked = set()
+        path = AStarPathfinder.find_path(worker_pos, target_pos, state, blocked)
+
+        if len(path) > 1:
+            next_step = path[1]
+            direction = direction_to(worker_pos, next_step)
+            return FarmerAction.move(direction)
+
+        return FarmerAction.pass_action()
+
+    @classmethod
+    def _execute_tile_action(
+        cls, task: Task, worker_pos: Position, state: WorldState
     ) -> FarmerAction:
-        """
-        Navigates unit to nearest tile orthogonally adjacent to the central shed.
-        """
-        if is_shed_adjacent(current_pos):
-            return FarmerAction.pass_action()
+        """Helper executing specific action on worker tile."""
+        task_type = task.task_type
 
-        nearest_shed_tile = min(
-            SHED_ADJACENT_TILES,
-            key=lambda tile: manhattan_distance(current_pos, tile),
-        )
-        return self.move_toward(current_pos, nearest_shed_tile, blocked_positions)
+        if "HARVEST" in task_type:
+            return FarmerAction.harvest()
+        elif "WATER" in task_type:
+            return FarmerAction.water()
+        elif "PLANT" in task_type:
+            crop = task.args[0] if task.args else "CARROT"
+            return FarmerAction.plant(crop)
+        elif "FEED" in task_type:
+            return FarmerAction("FEED")
+        elif "CARE" in task_type:
+            return FarmerAction("CARE")
+        elif "BUILD_PASTURE" in task_type:
+            return FarmerAction("BUILD_PASTURE")
+        elif "BUILD_COOP" in task_type:
+            return FarmerAction("BUILD_COOP")
+        elif "PLACE" in task_type:
+            animal = task.args[0] if task.args else "COW"
+            return FarmerAction.place(animal)
+        elif "COLLECT_FERTILIZER" in task_type:
+            return FarmerAction("COLLECT_FERTILIZER")
+        elif "REMOVE_WEED" in task_type or "CLEAR" in task_type:
+            return FarmerAction("DIG")
+
+        return FarmerAction.pass_action()
+
+
+# Legacy backward compatibility alias
+MovementEngine = MovementPlanner

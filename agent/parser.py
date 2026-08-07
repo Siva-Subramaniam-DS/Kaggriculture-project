@@ -1,61 +1,62 @@
 """
-Observation Parser for Kaggriculture.
-Parses raw observation dictionaries from Kaggle environment into strongly-typed WorldState objects.
+Observation Parser Module for Kaggriculture AI System.
+Parses raw Kaggle environment observation dictionary into validated, strongly-typed WorldState object graph.
 """
 
-from typing import Dict, Any, List
-from .state import (
+from typing import Dict, Any, List, Set, Tuple, Optional
+from .world_state import (
     WorldState,
     PlayerState,
     TileState,
     PlantState,
-    WeedState,
     AnimalState,
     MarketState,
     TownState,
 )
-from .helpers import get_quadrant
-from utils.logger import AgentLogger
+from .constants import BOARD_SIZE, TURNS_PER_DAY
 
 
 class ObservationParser:
     """
-    Parses Kaggle Environment raw observation dict into typed WorldState.
+    Observation Parser converting raw Kaggle dictionary to WorldState domain model.
+    Handles data validation, type coercion, and missing field fallbacks.
     """
 
     @classmethod
     def parse(cls, obs: Dict[str, Any]) -> WorldState:
-        """Main parsing entry point."""
-        player_id = obs.get("player", 0)
-        day = obs.get("day", 0)
-        hour = obs.get("hour", 0)
-        step = obs.get("step", day * 24 + hour)
-
-        farms_data = obs.get("farms", [{}, {}])
-        my_farm = farms_data[player_id] if len(farms_data) > player_id else {}
+        """
+        Parses raw Kaggle observation dictionary into typed WorldState instance.
+        """
+        step = int(obs.get("step", 0))
+        day = int(obs.get("day", step // TURNS_PER_DAY))
+        hour = int(obs.get("hour", step % TURNS_PER_DAY))
+        player_id = int(obs.get("player", 0))
         opp_id = 1 - player_id
-        opp_farm = farms_data[opp_id] if len(farms_data) > opp_id else {}
 
-        private_data = obs.get("private", {})
+        farms = obs.get("farms", [{}, {}])
+        my_farm_raw = farms[player_id] if len(farms) > player_id else {}
+        opp_farm_raw = farms[opp_id] if len(farms) > opp_id else {}
 
-        # Parse player states
-        me = cls._parse_player(my_farm, private_data, is_me=True)
-        opponent = cls._parse_player(opp_farm, private_data={}, is_me=False)
-
-        # Parse grid tiles
-        grid = cls._parse_grid(my_farm.get("tiles", []))
-
-        # Parse market state
+        private = obs.get("private", {})
         market_raw = obs.get("market", {})
+        town_raw = obs.get("town", {})
+
+        # Parse Player States
+        me = cls._parse_player_state(player_id, my_farm_raw, private, is_me=True)
+        opponent = cls._parse_player_state(opp_id, opp_farm_raw, {}, is_me=False)
+
+        # Parse Grid Tiles
+        grid = cls._parse_grid(my_farm_raw.get("tiles", []))
+
+        # Parse Shared Market State
         market = MarketState(
-            inventory=market_raw.get("inventory", {}),
-            prices=market_raw.get("prices", {}),
+            inventory=dict(market_raw.get("inventory", {})),
+            prices=dict(market_raw.get("prices", {})),
         )
 
-        # Parse town state
-        town_raw = obs.get("town", {})
+        # Parse Shared Town State
         town = TownState(
-            unlocked_shops=town_raw.get("unlocked_shops", [])
+            unlocked_shops=list(town_raw.get("unlocked_shops", [])),
         )
 
         return WorldState(
@@ -65,88 +66,96 @@ class ObservationParser:
             player_id=player_id,
             me=me,
             opponent=opponent,
-            grid=grid,
             market=market,
             town=town,
+            grid=grid,
         )
 
     @classmethod
-    def _parse_player(cls, farm_data: Dict[str, Any], private_data: Dict[str, Any], is_me: bool) -> PlayerState:
-        money = float(farm_data.get("money", 0.0))
-        farmer_pos = tuple(farm_data.get("farmer", [4, 4]))
-        hands_pos = [tuple(h) for h in farm_data.get("hands", [])]
-        unlocked_quadrants = farm_data.get("unlocked_quadrants", ["NW"])
-        hires_today = farm_data.get("hires_today", 0)
+    def _parse_player_state(
+        cls, player_id: int, farm_raw: Dict[str, Any], private_raw: Dict[str, Any], is_me: bool
+    ) -> PlayerState:
+        money = float(farm_raw.get("money", 0.0))
+        farmer_pos_list = farm_raw.get("farmer", [4, 4])
+        farmer_pos = (int(farmer_pos_list[0]), int(farmer_pos_list[1]))
 
-        if is_me:
-            shed = private_data.get("shed", {})
-            seeds = private_data.get("seeds", {})
-            inventories = private_data.get("inventories", [{}])
-        else:
-            shed = {}
-            seeds = {}
-            inventories = [{}]
+        hands_raw = farm_raw.get("hands", [])
+        hands_pos = [(int(h[0]), int(h[1])) for h in hands_raw if len(h) >= 2]
+
+        unlocked_quadrants = set(farm_raw.get("unlocked_quadrants", ["NW"]))
+        hires_today = int(farm_raw.get("hires_today", 0))
+
+        shed = dict(private_raw.get("shed", {})) if is_me else {}
+        seeds = dict(private_raw.get("seeds", {})) if is_me else {}
+        inventories_raw = private_raw.get("inventories", []) if is_me else []
+        inventories = [dict(inv) for inv in inventories_raw]
 
         return PlayerState(
+            player_id=player_id,
             money=money,
             farmer_pos=farmer_pos,
             hands_pos=hands_pos,
             unlocked_quadrants=unlocked_quadrants,
+            hires_today=hires_today,
             shed=shed,
             seeds=seeds,
             inventories=inventories,
-            hires_today=hires_today,
         )
 
     @classmethod
-    def _parse_grid(cls, raw_tiles: List[List[Any]]) -> List[List[TileState]]:
+    def _parse_grid(cls, tiles_raw: List[List[Any]]) -> List[List[TileState]]:
         grid: List[List[TileState]] = []
-        for y in range(len(raw_tiles)):
-            row: List[TileState] = []
-            for x in range(len(raw_tiles[y])):
-                tile = cls._parse_tile(x, y, raw_tiles[y][x])
-                row.append(tile)
-            grid.append(row)
+
+        for y in range(BOARD_SIZE):
+            row_tiles: List[TileState] = []
+            for x in range(BOARD_SIZE):
+                raw_cell = None
+                if y < len(tiles_raw) and x < len(tiles_raw[y]):
+                    raw_cell = tiles_raw[y][x]
+
+                tile = cls._parse_single_tile(x, y, raw_cell)
+                row_tiles.append(tile)
+            grid.append(row_tiles)
+
         return grid
 
     @classmethod
-    def _parse_tile(cls, x: int, y: int, raw_tile: Any) -> TileState:
-        quadrant = get_quadrant(x, y)
-        if raw_tile == "LOCKED":
-            return TileState(x=x, y=y, quadrant=quadrant, is_locked=True, is_empty=False)
-        elif raw_tile is None:
-            return TileState(x=x, y=y, quadrant=quadrant, is_locked=False, is_empty=True)
+    def _parse_single_tile(cls, x: int, y: int, raw_cell: Any) -> TileState:
+        if raw_cell is None:
+            return TileState(x=x, y=y, is_locked=False)
+        if raw_cell == "LOCKED":
+            return TileState(x=x, y=y, is_locked=True)
 
-        if isinstance(raw_tile, dict):
-            kind = raw_tile.get("kind")
+        if isinstance(raw_cell, dict):
+            kind = raw_cell.get("kind", "").upper()
+
             if kind == "PLANT":
                 plant = PlantState(
-                    crop=raw_tile.get("crop", "WHEAT"),
-                    planted_day=raw_tile.get("planted_day", 0),
-                    watered_today=raw_tile.get("watered_today", False),
-                    consecutive_unwatered=raw_tile.get("consecutive_unwatered", 0),
-                    yield_units=raw_tile.get("yield_units", 0),
-                    max_lifespan_step=raw_tile.get("max_lifespan_step", -1),
-                    fertilized_until_day=raw_tile.get("fertilized_until_day", -1),
+                    crop=str(raw_cell.get("crop", "WHEAT")).upper(),
+                    planted_day=int(raw_cell.get("planted_day", 0)),
+                    watered_today=bool(raw_cell.get("watered_today", False)),
+                    consecutive_unwatered=int(raw_cell.get("consecutive_unwatered", 0)),
+                    yield_units=int(raw_cell.get("yield_units", 0)),
+                    max_lifespan_step=int(raw_cell.get("max_lifespan_step", -1)),
+                    fertilized_until_day=int(raw_cell.get("fertilized_until_day", -1)),
                 )
-                return TileState(x=x, y=y, quadrant=quadrant, is_locked=False, is_empty=False, plant=plant)
+                return TileState(x=x, y=y, is_locked=False, plant=plant)
 
             elif kind == "WEED":
-                return TileState(x=x, y=y, quadrant=quadrant, is_locked=False, is_empty=False, weed=WeedState())
+                return TileState(x=x, y=y, is_locked=False, weed=True)
 
-            elif kind in ("COOP", "PASTURE"):
+            elif kind in ["COOP", "PASTURE"]:
                 animal = AnimalState(
                     kind=kind,
-                    animal=raw_tile.get("animal"),
-                    placed_day=raw_tile.get("placed_day", -1),
-                    yield_units=raw_tile.get("yield_units", 0),
-                    fed_today=raw_tile.get("fed_today", False),
-                    consecutive_unfed=raw_tile.get("consecutive_unfed", 0),
-                    cared_today=raw_tile.get("cared_today", False),
-                    fertilizer_available=raw_tile.get("fertilizer_available", False),
-                    pending_care_bonus=raw_tile.get("pending_care_bonus", 0),
+                    animal=str(raw_cell.get("animal")).upper() if raw_cell.get("animal") else None,
+                    placed_day=int(raw_cell.get("placed_day", 0)),
+                    yield_units=int(raw_cell.get("yield_units", 0)),
+                    fed_today=bool(raw_cell.get("fed_today", False)),
+                    consecutive_unfed=int(raw_cell.get("consecutive_unfed", 0)),
+                    cared_today=bool(raw_cell.get("cared_today", False)),
+                    fertilizer_available=bool(raw_cell.get("fertilizer_available", False)),
+                    pending_care_bonus=int(raw_cell.get("pending_care_bonus", 0)),
                 )
-                return TileState(x=x, y=y, quadrant=quadrant, is_locked=False, is_empty=False, animal=animal)
+                return TileState(x=x, y=y, is_locked=False, animal=animal)
 
-        # Fallback empty
-        return TileState(x=x, y=y, quadrant=quadrant, is_locked=False, is_empty=True)
+        return TileState(x=x, y=y, is_locked=False)
