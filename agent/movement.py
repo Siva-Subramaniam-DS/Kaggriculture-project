@@ -80,6 +80,8 @@ class MovementPlanner:
             return FarmerAction.place(animal)
         elif "COLLECT_FERTILIZER" in task_type:
             return FarmerAction("COLLECT_FERTILIZER")
+        elif "FERTILIZE" in task_type:
+            return FarmerAction("FERTILIZE")
         elif "REMOVE_WEED" in task_type or "CLEAR" in task_type:
             return FarmerAction("DIG")
 

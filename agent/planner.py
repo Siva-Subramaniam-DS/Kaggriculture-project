@@ -85,7 +85,7 @@ class GrandmasterPlanner:
         # 8a. Aggressive Early-Day Worker Hiring
         target_hires = EconomyEngine.get_target_hires(state)
         needed_hires = max(0, target_hires - state.me.hires_today)
-        if needed_hires > 0 and state.me.money >= 150.0:
+        if needed_hires > 0 and state.me.money >= 120.0:
             for _ in range(min(needed_hires, 4)):
                 market_orders.append(["HIRE"])
 
@@ -93,14 +93,34 @@ class GrandmasterPlanner:
         if EconomyEngine.should_buy_land(state) and empty_unlocked_tiles < 15:
             market_orders.append(["BUY_LAND"])
 
-        # 8c. Bulk Seed Buying Orders (Keep empty tiles planted with high-ROI crops)
-        needed_seeds = max(0, min(15, empty_unlocked_tiles - seeds_held))
-        if needed_seeds > 0 and state.me.money >= 60.0:
-            if state.day <= 6:
-                # Early game: Carrot (fast 2-day ROI)
+        # 8c. Livestock Purchasing (Goose, Cow, Sheep)
+        wheat_in_shed = state.me.shed.get("WHEAT", 0) + state.me.seeds.get("WHEAT", 0)
+        geese_held = state.me.shed.get("GOOSE", 0) + sum(inv.get("GOOSE", 0) for inv in state.me.inventories)
+        cows_held = state.me.shed.get("COW", 0) + sum(inv.get("COW", 0) for inv in state.me.inventories)
+        sheep_held = state.me.shed.get("SHEEP", 0) + sum(inv.get("SHEEP", 0) for inv in state.me.inventories)
+
+        # Buy Goose (Eggs daily) starting early
+        if geese_held < 2 and state.me.money >= 500 and state.day <= 20:
+            market_orders.append(["BUY_ANIMAL", "GOOSE", 1])
+        # Buy Cow (Milk every 2 days)
+        elif cows_held < 2 and state.me.money >= 800 and wheat_in_shed >= 5 and state.day <= 18:
+            market_orders.append(["BUY_ANIMAL", "COW", 1])
+        # Buy Sheep (Wool every 3 days)
+        elif sheep_held < 1 and state.me.money >= 1000 and wheat_in_shed >= 5 and state.day <= 18:
+            market_orders.append(["BUY_ANIMAL", "SHEEP", 1])
+
+        # 8d. Bulk Seed Buying Orders (Keep 100% of unlocked tiles planted)
+        needed_seeds = max(0, min(20, empty_unlocked_tiles - seeds_held))
+        if needed_seeds > 0 and state.me.money >= 50.0:
+            total_wheat = state.me.seeds.get("WHEAT", 0) + state.me.shed.get("WHEAT", 0)
+            if total_wheat < 4:
+                market_orders.append(["BUY_SEED", "WHEAT", 4])
+
+            if state.day <= 5:
+                # Early game: Carrot
                 market_orders.append(["BUY_SEED", "CARROT", min(needed_seeds, 6)])
             elif state.day <= 24:
-                # Mid game: Melon (high $250 ROI) & Carrot
+                # Mid game: Melon, Carrot
                 melon_qty = min(needed_seeds, 4)
                 carrot_qty = max(0, min(needed_seeds - melon_qty, 4))
                 if melon_qty > 0:
@@ -108,22 +128,15 @@ class GrandmasterPlanner:
                 if carrot_qty > 0:
                     market_orders.append(["BUY_SEED", "CARROT", carrot_qty])
             elif state.day <= 27:
-                # Late game: Wheat (quick harvest before end)
-                market_orders.append(["BUY_SEED", "WHEAT", min(needed_seeds, 6)])
+                # Late game: Fast Carrot harvests
+                market_orders.append(["BUY_SEED", "CARROT", min(needed_seeds, 6)])
 
-        # 8d. Livestock Buying Orders (Cow + Wheat feed loop)
-        wheat_in_shed = state.me.shed.get("WHEAT", 0)
-        cows_held = state.me.shed.get("COW", 0) + sum(inv.get("COW", 0) for inv in state.me.inventories)
-        cow_structures = sum(1 for t in state.get_animal_structures() if t.animal and t.animal.animal == "COW")
-        if cows_held + cow_structures < 2 and state.me.money >= 1500 and wheat_in_shed >= 10 and state.day <= 15:
-            market_orders.append(["BUY_ANIMAL", "COW", 1])
-
-        # 8e. Produce Selling Orders (Sell all produce sitting in shed)
+        # 8e. Produce & Product Selling Orders (Sell all harvested items in shed)
         shed_produce = dict(state.me.shed)
         for item, qty in shed_produce.items():
             if qty > 0 and item not in ["COW", "GOOSE", "SHEEP"]:
-                # Keep up to 5 Wheat for animal feed, sell everything else
-                sell_qty = qty - 5 if item == "WHEAT" else qty
+                # Reserve 8 Wheat for animal feed, sell everything else
+                sell_qty = qty - 8 if item == "WHEAT" else qty
                 if sell_qty > 0:
                     market_orders.append(["SELL", item, sell_qty])
 
